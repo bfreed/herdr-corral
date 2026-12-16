@@ -2093,6 +2093,48 @@ class CloneDependencyTests(unittest.TestCase):
         self.assertTrue((self.wt / "node_modules" / "left-pad" / "index.js").is_file())
         self.assertFalse((self.wt / "node_modules").is_symlink())
 
+    def prepare_with_npm_record(self, wanted, installed):
+        """Matching lockfiles that want `wanted`, over modules npm recorded as `installed`."""
+        for checkout in (self.canon, self.wt):
+            (checkout / "package-lock.json").write_text(json.dumps({"packages": {"": {"version": "2.0.0"}, **wanted}}))
+        (self.wt / "package.json").write_text("{}")
+        (self.canon / "node_modules").mkdir()
+        (self.canon / "node_modules" / ".package-lock.json").write_text(json.dumps({"packages": installed}))
+        real_run = hwt.run
+        installs = []
+
+        def run(command, **kwargs):
+            if command[0] != "npm":
+                return real_run(command, **kwargs)
+            installs.append((command, kwargs["cwd"]))
+            return mock.Mock(returncode=0)
+
+        with mock.patch.object(hwt.shutil, "which", return_value="/usr/bin/npm"), \
+             mock.patch.object(hwt, "run", side_effect=run):
+            return hwt.prepare_dependencies(self.canon, self.wt, {"policy": "clone"}), installs
+
+    def test_canonical_modules_missing_a_package_are_not_cloned(self):
+        result, installs = self.prepare_with_npm_record(
+            {"node_modules/vue": {"version": "3.5.0"}, "node_modules/uqr": {"version": "0.1.3"}},
+            {"node_modules/vue": {"version": "3.5.0"}})
+        self.assertEqual(result, "installed")
+        self.assertEqual(installs, [(["npm", "ci"], self.wt)])
+        self.assertFalse((self.wt / "node_modules").exists())
+
+    def test_canonical_modules_at_an_old_version_are_not_cloned(self):
+        result, installs = self.prepare_with_npm_record(
+            {"node_modules/vue": {"version": "3.5.0"}}, {"node_modules/vue": {"version": "3.4.0"}})
+        self.assertEqual(result, "installed")
+        self.assertEqual(installs, [(["npm", "ci"], self.wt)])
+
+    def test_optional_packages_for_other_platforms_do_not_block_cloning(self):
+        result, installs = self.prepare_with_npm_record(
+            {"node_modules/vue": {"version": "3.5.0"},
+             "node_modules/@esbuild/win32-x64": {"version": "0.25.0", "optional": True}},
+            {"node_modules/vue": {"version": "3.5.0"}})
+        self.assertEqual(result, "cloned")
+        self.assertEqual(installs, [])
+
     def test_lockfile_mismatch_falls_back_to_install_detection(self):
         (self.canon / "package-lock.json").write_text("one")
         (self.wt / "package-lock.json").write_text("two")

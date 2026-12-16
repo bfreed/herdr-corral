@@ -49,7 +49,7 @@ class SafetyError(WorkflowError):
 
 WINDOWS = os.name == "nt"  # patched in tests; never patch os.name (pathlib reads it)
 
-__version__ = "1.4.5"
+__version__ = "1.4.6"
 
 GITHUB_REPO = "bfreed/herdr-corral"
 DEFAULT_CONFIG = Path.home() / ".config/herdr-corral/config.toml"
@@ -484,6 +484,29 @@ def clone_tree(source: Path, destination: Path) -> bool:
         return False
 
 
+def outdated_npm_modules(lockfile: Path, modules: Path) -> list[str]:
+    """Packages an npm lockfile wants that the installed modules lack or hold at
+    another version, going by npm's own record of the install (npm 7+). Empty
+    when there is no such record to compare."""
+    try:
+        wanted = json.loads(lockfile.read_text(encoding="utf-8"))["packages"]
+        installed = json.loads((modules / ".package-lock.json").read_text(encoding="utf-8"))["packages"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return []
+    outdated = []
+    for path, entry in wanted.items():
+        if not path.startswith("node_modules/"):
+            continue  # the project itself, or a workspace's own folder
+        found = installed.get(path)
+        if found is None:
+            # npm leaves out optional packages built for other platforms
+            if not (entry.get("optional") or entry.get("devOptional")):
+                outdated.append(path)
+        elif found.get("version") != entry.get("version"):
+            outdated.append(path)
+    return outdated
+
+
 def prepare_dependencies(canonical: Path, worktree: Path, dep: dict[str, Any]) -> str:
     policy = dep.get("policy", "independent")
     directory = safe_relative(dep.get("directory", "node_modules"))
@@ -493,8 +516,9 @@ def prepare_dependencies(canonical: Path, worktree: Path, dep: dict[str, Any]) -
     if policy in ("auto", "clone"):
         # Best-effort defaults. "clone": copy the canonical checkout's modules
         # (copy-on-write where the filesystem supports it) when lockfiles are
-        # identical, else fall through to the lockfile-detected install, same
-        # as "auto". Failures warn instead of aborting the bootstrap.
+        # identical and those modules are up to date with theirs, else fall
+        # through to the lockfile-detected install, same as "auto". Failures
+        # warn instead of aborting the bootstrap.
         if destination.is_dir() and not is_link(destination):
             return "present"
         if is_link(destination):
@@ -510,10 +534,16 @@ def prepare_dependencies(canonical: Path, worktree: Path, dep: dict[str, Any]) -
                 worktree_lockfile = worktree / clone_lock
                 if (source_dir is not None and source_dir.is_dir() and worktree_lockfile.is_file()
                         and lockfile_digest(canonical / clone_lock) == lockfile_digest(worktree_lockfile)):
-                    if clone_tree(source_dir, destination):
+                    outdated = outdated_npm_modules(worktree_lockfile, source_dir)
+                    if outdated:
+                        log(f"not cloning {directory}: {len(outdated)} package(s) in {canonical} are missing or "
+                            f"out of date (such as {outdated[0].removeprefix('node_modules/')}); "
+                            "run npm ci there to make new worktrees fast again")
+                    elif clone_tree(source_dir, destination):
                         log(f"cloned {directory} from the canonical checkout")
                         return "cloned"
-                    log(f"warning: cloning {directory} failed; falling back to install")
+                    else:
+                        log(f"warning: cloning {directory} failed; falling back to install")
         command = detect_install_command(worktree)
         if not command:
             return "none"
