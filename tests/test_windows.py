@@ -132,6 +132,66 @@ class WindowsReminderTests(unittest.TestCase):
         command.assert_not_called()
 
 
+class WindowsAgentCommandTests(unittest.TestCase):
+    """The agent's command, typed into a Desktop tab's shell on Windows."""
+
+    def typed(self, shell, kind, args):
+        core = hwt.HerdrCore("hc")
+        with as_windows(), mock.patch.object(hwt, "run") as command, \
+                mock.patch.object(hwt, "login_shell", return_value=shell):
+            core.start_agent("t1", "hwt-1", kind, args)
+        command.assert_called_once()
+        argv = command.call_args.args[0]
+        self.assertEqual(argv[:3], ["hc", "send", "t1"])
+        return argv[3]
+
+    def test_powershell_arguments_are_single_quoted(self):
+        for shell in (r"C:\Program Files\PowerShell\7\pwsh.exe",
+                      r"C:\Windows\System32\WindowsPowerShell\v1.0\PowerShell.EXE"):
+            with self.subTest(shell=shell):
+                text = self.typed(shell, "claude", [
+                    "--model", "opus 4.5", "--append-system-prompt", "it's $env:USERPROFILE; rm *",
+                    "--add-dir", r"C:\Users\me\my repo", "a,b", ""])
+                self.assertEqual(text, "claude --model 'opus 4.5' --append-system-prompt "
+                                       "'it''s $env:USERPROFILE; rm *' "
+                                       r"--add-dir 'C:\Users\me\my repo' 'a,b' ''")
+
+    def test_powershell_quotes_what_it_would_split_or_read_as_a_list(self):
+        shell = r"C:\Program Files\PowerShell\7\pwsh.exe"
+        self.assertEqual(self.typed(shell, "codex", ["-m", "gpt-5.1", "-c", "model_reasoning_effort=high"]),
+                         "codex -m 'gpt-5.1' -c 'model_reasoning_effort=high'")
+        self.assertEqual(self.typed(shell, "claude", ["--model", "opus", "--effort", "high"]),
+                         "claude --model opus --effort high")
+
+    def test_cmd_arguments_are_double_quoted_by_the_c_runtimes_rules(self):
+        text = self.typed(r"C:\Windows\System32\cmd.exe", "claude", [
+            "--model", "my model", 'say "hi"', "C:\\my dir\\", 'tail\\"', "a&b"])
+        self.assertEqual(text, 'claude --model "my model" "say \\"hi\\"" "C:\\my dir\\\\" "tail\\\\\\"" "a&b"')
+
+    def test_no_arguments_types_only_the_kind_without_asking_for_the_shell(self):
+        core = hwt.HerdrCore("hc")
+        with as_windows(), mock.patch.object(hwt, "run") as command, \
+                mock.patch.object(hwt, "login_shell", side_effect=AssertionError("not needed")):
+            core.start_agent("t1", "hwt-1", "claude")
+        command.assert_called_once_with(["hc", "send", "t1", "claude"])
+
+    def test_agent_args_keep_windows_backslashes(self):
+        raw = r'--add-dir "C:\Users\me\my repo" --log C:\logs\a.txt ' + "'x y'"
+        with as_windows():
+            self.assertEqual(hwt.split_agent_args(raw),
+                             ["--add-dir", r"C:\Users\me\my repo", "--log", r"C:\logs\a.txt", "x y"])
+            with self.assertRaisesRegex(hwt.WorkflowError, "not quoted correctly"):
+                hwt.split_agent_args(r'--add-dir "C:\Users\me')
+        with as_posix():
+            self.assertEqual(hwt.split_agent_args(r"a\ b 'c d'"), ["a b", "c d"])
+
+    def test_a_harness_is_known_by_its_program_name(self):
+        with as_windows():
+            self.assertEqual(hwt.model_effort_args(r"C:\Tools\Claude.EXE", "opus", None), ["--model", "opus"])
+            self.assertEqual(hwt.model_effort_args("Codex.exe", None, "high"),
+                             ["-c", "model_reasoning_effort=high"])
+
+
 class WindowsProcessTests(unittest.TestCase):
     NETSTAT = """
 Active Connections

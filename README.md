@@ -44,6 +44,8 @@ The clone is the installation — `hwt update` later updates it in place. The in
 hwt new [feature/my-task]   # worktree + env files + deps + tabs, focused and ready
                             # omit the branch to pick repo, base, and name interactively;
                             # inside a worktree, offers to stack on its branch
+hwt new feature/my-task --agent codex --model <model> --effort high
+                            # another agent, model or effort for this one worktree
 hwt open [target]           # (re)open with the standard layout; omit to pick from a list
 hwt dev                     # start the repo's dev server on the leased port
 hwt list                    # configured repos and live worktrees
@@ -51,6 +53,14 @@ hwt status                  # port leases, lockfile drift, listening state
 hwt reap [--dry-run]        # stop dev servers left running from deleted worktrees
 hwt init                    # (re)configure the current repo interactively
 ```
+
+**Another agent for one worktree.** `hwt new` starts the configured `agent_kind` in the `agent` tab. Four flags change that for the worktree it creates, with no edit to `config.toml`:
+
+- `--agent <kind>` starts that agent instead, also in a repository with `start_agent = false`. `--agent none` starts none.
+- `--model <model>` and `--effort <level>` are passed in the agent's own spelling: `--model` / `--effort` for `claude`, `agy` and `grok`, and `-m` / `-c model_reasoning_effort=<level>` for `codex`. Corral doesn't know these two for other agents and refuses them there; use `--agent-args`.
+- `--agent-args "<args>"` adds any other arguments, quoted as in a shell: `--agent-args "--add-dir '/srv/shared data'"`. A value that starts with a dash and has no space needs the `=` form: `--agent-args=--verbose`.
+
+Corral quotes the arguments for the tab's shell (Herdr does in the TUI). A flag it can't honor stops `hwt new` before anything is created: `--agent none` with one of the others, an empty value, `--model` for an agent Corral has no spelling for, flags for an agent that won't start (`start_agent = false` and no `--agent`), or a Herdr whose `agent start` takes no arguments for the agent. The choice stays with the worktree: `hwt open` on it later starts the same agent the same way, until the worktree is removed.
 
 Finishing work:
 

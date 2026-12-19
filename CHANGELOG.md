@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.5.0 — 2026-12-18
+
+- **`hwt new` can pick the agent for one worktree.** Until now the `agent` tab always got the configured `agent_kind`, so a worktree for another agent meant editing `config.toml` or quitting the one that had started. Four new flags: `--agent <kind>` starts that agent (also where the repository has `start_agent = false`), `--agent none` starts none, `--model` and `--effort` are passed in the agent's own spelling (`claude`, `agy`, `grok` and `codex`), and `--agent-args "<args>"` adds any other arguments. Corral quotes them for the tab's shell, on Windows for PowerShell. A flag it can't honor stops `hwt new` before anything is created. The choice stays with the worktree, so Herdr's own worktree hook and a later `hwt open` start the same agent. Without the flags nothing changes.
+
 ## 1.4.6 — 2026-12-16
 
 - **A new worktree could get an out-of-date `node_modules`.** The `clone` policy copied the main checkout's `node_modules` whenever the two lockfiles matched, without checking that it had been installed from that lockfile. After a `git pull` in the main checkout with no `npm install`, every new worktree got the old packages, and the app failed on the missing ones. For npm, Corral now compares npm's record of the install (`node_modules/.package-lock.json`) with the lockfile first. If a package is missing or at another version, it runs the normal install in the worktree and says to run `npm ci` in the main checkout. pnpm, yarn and bun keep the lockfile check only.

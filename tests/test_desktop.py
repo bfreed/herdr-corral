@@ -4,6 +4,7 @@ import contextlib
 import io
 import json
 import os
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -143,6 +144,164 @@ class NewWorktreeTests(DesktopTestCase):
     def test_no_space_is_made_for_the_main_checkout(self):
         self.new()
         self.assertFalse(any(Path(t["cwd"]) == self.repo for t in self.core.terms.values()))
+
+
+class NewWorktreeAgentFlagTests(DesktopTestCase):
+    """`hwt new --agent/--model/--effort/--agent-args`: what gets typed into the agent tab."""
+
+    def new(self, *flags, branch="feature/x", agent_kind="claude", **repo):
+        args = hwt.parser().parse_args(["new", branch, "--repo", str(self.repo), "--background", *flags])
+        args.config = Path("/nonexistent")
+        cfg = {**self.cfg(**repo), "agent_kind": agent_kind}
+        out = io.StringIO()
+        with mock.patch.object(hwt.sys, "stdin", mock.Mock(isatty=lambda: False)), \
+             contextlib.redirect_stdout(out):
+            hwt.cmd_new(args, cfg, self.state, self.herdr)
+        return json.loads(out.getvalue())
+
+    def typed(self):
+        return [text for _, text in self.core.sent]
+
+    @staticmethod
+    def command(kind, *args):
+        # Quoted for this platform's shell; the quoting itself is pinned in
+        # QuotingTests below and in test_windows.py.
+        return " ".join([kind, *map(hwt.shell_quote, args)])
+
+    def assert_nothing_was_created(self, branch="feature/x"):
+        self.assertEqual(self.core.terms, {}, "no space or tab")
+        self.assertEqual(self.core.sent, [])
+        self.assertEqual(hwt.git(self.repo, "branch", "--list", branch).stdout.strip(), "")
+        self.assertEqual(list(self.worktrees.iterdir()), [], "no worktree folder")
+
+    def test_without_the_flags_the_configured_agent_is_typed_as_before(self):
+        result = self.new()
+        by_label = {t["labels"]["corral.tab"]: t for t in self.core.space_of(result["workspace_id"])}
+        self.assertEqual(self.core.sent, [(by_label["agent"]["address"], "claude")])
+
+    def test_model_and_effort_become_each_harness_own_flags(self):
+        cases = {"claude": ("--model", "opus", "--effort", "high"),
+                 "agy": ("--model", "opus", "--effort", "high"),
+                 "grok": ("--model", "opus", "--effort", "high"),
+                 "codex": ("-m", "opus", "-c", "model_reasoning_effort=high")}
+        for kind, expected in cases.items():
+            with self.subTest(kind=kind):
+                self.core.sent.clear()
+                self.new("--agent", kind, "--model", "opus", "--effort", "high", branch=f"flags/{kind}")
+                self.assertEqual(self.typed(), [self.command(kind, *expected)])
+
+    def test_model_or_effort_alone(self):
+        self.new("--model", "sonnet", branch="only/model")
+        self.new("--agent", "codex", "--effort", "low", branch="only/effort")
+        self.assertEqual(self.typed(), [self.command("claude", "--model", "sonnet"),
+                                        self.command("codex", "-c", "model_reasoning_effort=low")])
+
+    def test_agent_replaces_the_configured_kind_for_this_worktree(self):
+        self.new("--agent", "codex")
+        self.assertEqual(self.typed(), ["codex"])
+
+    def test_agent_args_follow_the_model_and_effort_flags(self):
+        self.new("--model", "opus", "--agent-args", '--verbose --add-dir "/tmp/my dir"')
+        self.assertEqual(self.typed(), [self.command(
+            "claude", "--model", "opus", "--verbose", "--add-dir", "/tmp/my dir")])
+
+    def test_agent_none_starts_no_agent_in_a_repository_that_starts_one(self):
+        for index, spelling in enumerate(("none", "None", " NONE ")):
+            with self.subTest(spelling=spelling):
+                result = self.new("--agent", spelling, branch=f"quiet/{index}")
+                labels = sorted(t["labels"]["corral.tab"] for t in self.core.space_of(result["workspace_id"]))
+                self.assertEqual(labels, ["agent", "server", "shell"])
+        self.assertEqual(self.core.sent, [])
+
+    def test_agent_none_cannot_be_combined_with_flags_for_an_agent(self):
+        for flags in (("--model", "opus"), ("--effort", "high"), ("--agent-args", "--verbose x"),
+                      ("--agent-args", "")):
+            with self.subTest(flags=flags):
+                with self.assertRaisesRegex(hwt.WorkflowError, f"--agent none.*{flags[0]}"):
+                    self.new("--agent", "none", *flags)
+                self.assert_nothing_was_created()
+
+    def test_an_explicit_agent_starts_where_start_agent_is_false(self):
+        self.new(branch="off/default", start_agent=False)
+        self.assertEqual(self.core.sent, [], "start_agent = false still starts none by itself")
+        self.new("--agent", "codex", "--model", "gpt", branch="off/explicit", start_agent=False)
+        self.assertEqual(self.typed(), [self.command("codex", "-m", "gpt")])
+
+    def test_flags_for_an_agent_that_will_not_start_are_refused(self):
+        for flags in (("--model", "opus"), ("--effort", "high"), ("--agent-args", "--verbose x")):
+            with self.subTest(flags=flags):
+                with self.assertRaisesRegex(hwt.WorkflowError, "start_agent = false.*--agent <kind>"):
+                    self.new(*flags, start_agent=False)
+                self.assert_nothing_was_created()
+
+    def test_an_unknown_harness_refuses_model_and_effort_but_takes_agent_args(self):
+        for kind in ("opencode", "my-agent"):
+            for flags in (("--model", "opus"), ("--effort", "high")):
+                with self.subTest(kind=kind, flags=flags):
+                    with self.assertRaisesRegex(hwt.WorkflowError, f"{kind}.*--agent-args"):
+                        self.new("--agent", kind, *flags)
+                    self.assert_nothing_was_created()
+        with self.assertRaisesRegex(hwt.WorkflowError, "hermes.*--agent-args"):
+            self.new("--model", "opus", agent_kind="hermes")
+        self.assert_nothing_was_created()
+        self.new("--agent", "opencode", "--agent-args", "--model anthropic/opus --continue x")
+        self.assertEqual(self.typed(), [self.command(
+            "opencode", "--model", "anthropic/opus", "--continue", "x")])
+
+    def test_empty_values_are_refused(self):
+        for flag in ("--agent", "--model", "--effort"):
+            for value in ("", "   "):
+                with self.subTest(flag=flag, value=value):
+                    with self.assertRaisesRegex(hwt.WorkflowError, f"{flag} needs a value"):
+                        self.new(flag, value)
+                    self.assert_nothing_was_created()
+
+    def test_badly_quoted_agent_args_are_refused(self):
+        with self.assertRaisesRegex(hwt.WorkflowError, "--agent-args is not quoted correctly"):
+            self.new("--agent-args", '--add-dir "/tmp/my dir')
+        self.assert_nothing_was_created()
+
+    def test_empty_agent_args_add_nothing(self):
+        self.new("--agent-args", "")
+        self.assertEqual(self.typed(), ["claude"])
+
+    def test_reopening_the_worktree_starts_the_same_agent_until_it_is_removed(self):
+        # FakeCore's agent tab always shows a shell, as after the agent was quit.
+        cfg = self.cfg()
+        chosen = self.new("--agent", "codex", "--model", "gpt", branch="keep/codex")
+        quiet = self.new("--agent", "none", branch="keep/none")
+        self.core.sent.clear()
+        for result in (chosen, quiet):
+            hwt.bootstrap(cfg, self.state, Path(result["worktree"]), result["workspace_id"], self.herdr)
+        self.assertEqual(self.typed(), [self.command("codex", "-m", "gpt")])
+        self.core.sent.clear()
+        for result in (chosen, quiet):
+            hwt.release_port(self.state, result["worktree"])
+            hwt.bootstrap(cfg, self.state, Path(result["worktree"]), result["workspace_id"], self.herdr)
+        self.assertEqual(self.typed(), ["claude", "claude"])
+
+
+class QuotingTests(DesktopTestCase):
+    def test_posix_arguments_are_typed_as_single_shell_words(self):
+        awkward = ["--model", "my model", "--append-system-prompt", "it's $HOME; rm -rf * `id` \"q\"", ""]
+        with mock.patch.object(hwt, "WINDOWS", False):
+            self.herdr.start_agent("t1", "hwt-1", "claude", awkward)
+        (pane, text), = self.core.sent
+        self.assertEqual(pane, "t1")
+        self.assertEqual(text, "claude --model 'my model' --append-system-prompt "
+                               "'it'\"'\"'s $HOME; rm -rf * `id` \"q\"' ''")
+        self.assertEqual(shlex.split(text), ["claude", *awkward])
+
+    def test_plain_posix_arguments_stay_bare(self):
+        with mock.patch.object(hwt, "WINDOWS", False):
+            self.herdr.start_agent("t1", "hwt-1", "codex", ["-m", "gpt-5.1", "-c", "model_reasoning_effort=high"])
+        self.assertEqual(self.core.sent, [("t1", "codex -m gpt-5.1 -c model_reasoning_effort=high")])
+
+    def test_no_arguments_types_only_the_kind(self):
+        for args in ((), (None,), ([],)):
+            self.core.sent.clear()
+            self.herdr.start_agent("t1", "hwt-1", "claude", *args)
+            self.assertEqual(self.core.sent, [("t1", "claude")])
 
 
 class SpaceMappingTests(DesktopTestCase):

@@ -172,6 +172,8 @@ Only add a `dev` command you verified in that repository's own files; supported 
 
 Tell the user: which repositories were configured and how, the verify verdict, plugin state, and how to update later (`hwt update`; `hwt doctor` announces available updates).
 
+Mention that one worktree can use another agent without changing the configuration: `hwt new <branch> --agent <kind>` (or `--agent none`), with `--model`, `--effort` and `--agent-args` for its settings; `hwt new -h` lists them.
+
 Also set the expectation for first use — it doubles as the live check this flow no longer performs: their first `hwt open <repository>` will open one Herdr workspace with exactly three tabs (`agent`, `shell`, `server`), starting their agent only in `agent` when `start_agent` is enabled, and re-running the same `hwt open` reuses that workspace. If a rerun ever creates a duplicate workspace, they should report it at https://github.com/bfreed/herdr-corral/issues with the output of `herdr workspace list`.
 
 ## Uninstall
