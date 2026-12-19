@@ -49,7 +49,7 @@ class SafetyError(WorkflowError):
 
 WINDOWS = os.name == "nt"  # patched in tests; never patch os.name (pathlib reads it)
 
-__version__ = "1.4.6"
+__version__ = "1.5.0"
 
 GITHUB_REPO = "bfreed/herdr-corral"
 DEFAULT_CONFIG = Path.home() / ".config/herdr-corral/config.toml"
@@ -678,11 +678,16 @@ def allocate_port(state_dir: Path, worktree: str, start: int, end: int,
     raise WorkflowError(f"no available development port in {start}-{end}")
 
 
-def release_port(state_dir: Path, worktree: str, cfg: dict[str, Any] | None = None) -> None:
-    """Return a worktree's port to the pool, and with `cfg`, stop serving it over HTTPS."""
+def release_port(state_dir: Path, worktree: str, cfg: dict[str, Any] | None = None, *,
+                 keep_agent: bool = False) -> None:
+    """Return a worktree's port to the pool, and with `cfg`, stop serving it over HTTPS.
+    The worktree is going, so what `hwt new` chose for its agent tab goes too
+    (keep_agent: the worktree stays, after a bootstrap that failed)."""
     key = str(Path(worktree).resolve())
     with locked_json(state_dir, "ports") as leases:
         port = leases.pop(key, None)
+    if not keep_agent:
+        remember_agent(state_dir, Path(worktree), None)
     if cfg is not None and port is not None:
         stop_https(cfg, int(port))
 
@@ -1234,6 +1239,29 @@ def teardown_suppressed(state_dir: Path, worktree: str) -> bool:
         return stamp is not None and now - float(stamp) <= TEARDOWN_SUPPRESS_TTL
 
 
+def remember_agent(state_dir: Path, worktree: Path, agent: tuple[bool, str, list[str]] | None) -> None:
+    """What `hwt new`'s flags chose for a worktree's agent tab: (start one?,
+    its kind, its extra arguments); None forgets it, leaving the configuration.
+    Kept in the state folder because `hwt new` isn't the only one to set the
+    worktree up: Herdr's worktree.created hook does too, at the same time, and
+    reopening it does again."""
+    key = str(Path(worktree).resolve())
+    with locked_json(state_dir, "agents") as agents:
+        # A choice whose worktree is gone is for nothing (as with port leases).
+        for stale in [k for k in agents if k != key and not Path(k).exists()]:
+            del agents[stale]
+        if agent is None:
+            agents.pop(key, None)
+        else:
+            agents[key] = list(agent)
+
+
+def remembered_agent(state_dir: Path, worktree: Path) -> tuple[bool, str, list[str]] | None:
+    with locked_json(state_dir, "agents") as agents:
+        entry = agents.get(str(Path(worktree).resolve()))
+    return (bool(entry[0]), str(entry[1]), [str(arg) for arg in entry[2]]) if entry else None
+
+
 class Herdr:
     def __init__(self, binary: str | None = None):
         self.binary = binary or os.environ.get("HERDR_BIN_PATH", "herdr")
@@ -1264,9 +1292,17 @@ class Herdr:
         obj = self.call(*args)["result"]
         return obj["tab"]["tab_id"], obj["root_pane"]["pane_id"]
 
-    def start_agent(self, pane_id: str, name: str, kind: str = "hermes") -> None:
+    def agent_start_takes_args(self) -> bool:
+        """Whether this herdr hands arguments on to the agent it starts
+        (`herdr agent start ... -- <agent-args...>`), going by its own help."""
+        result = run([self.binary, "agent", "start", "--help"], check=False)
+        return bool(re.search(r"agent[-_]arg", result.stdout + result.stderr, re.IGNORECASE))
+
+    def start_agent(self, pane_id: str, name: str, kind: str = "hermes",
+                    args: list[str] | None = None) -> None:
+        # herdr quotes the arguments for the pane's shell itself.
         result = run([self.binary, "agent", "start", name, "--kind", kind, "--pane", pane_id,
-                      "--timeout", "120000"], check=False)
+                      "--timeout", "120000", *(["--", *args] if args else [])], check=False)
         if not result.returncode:
             return
         detail = (result.stderr or result.stdout or "").strip()
@@ -1305,9 +1341,8 @@ class Herdr:
             # Herdr's Windows panes run PowerShell (pwsh, else powershell). It
             # has no tty to write to, so the command is typed; in a new tab it
             # clears the screen first, so the typed command doesn't stay there.
-            quoted = "'" + message.replace("'", "''") + "'"
             command = ("Clear-Host; " if fresh else "Write-Host ''; ") + \
-                f"Write-Host {quoted} -ForegroundColor DarkGray; Write-Host ''"
+                f"Write-Host {powershell_quote(message)} -ForegroundColor DarkGray; Write-Host ''"
         else:
             command = f"printf '\\n%s\\n\\n' {shlex.quote(message)}"
         with contextlib.suppress(WorkflowError):
@@ -1344,6 +1379,8 @@ class FakeHerdrForTests:
     def __init__(self):
         self.workspaces: dict[str, list[dict[str, str]]] = {}
         self.agent_starts = 0
+        self.agent_launches: list[tuple[str, list[str]]] = []
+        self.agent_takes_args = True
         self.agent_panes: set[str] = set()
         self.reminders: list[tuple[str, str]] = []
         self.commands: list[tuple[str, str]] = []
@@ -1362,8 +1399,10 @@ class FakeHerdrForTests:
         n=len(self.workspaces[workspace])+1; tab={"tab_id":f"{workspace}:t{n}","label":label,"pane_id":f"{workspace}:p{n}"}
         self.workspaces[workspace].append(tab); return tab["tab_id"],tab["pane_id"]
 
-    def start_agent(self, pane_id: str, name: str, kind: str = "hermes"):
+    def agent_start_takes_args(self) -> bool: return self.agent_takes_args
+    def start_agent(self, pane_id: str, name: str, kind: str = "hermes", args: list[str] | None = None):
         self.agent_starts += 1
+        self.agent_launches.append((kind, list(args or [])))
         self.agent_panes.add(pane_id)
     def has_agent(self, pane_id: str) -> bool: return pane_id in self.agent_panes
     def metadata(self, workspace: str, tokens: dict[str,str]): pass
@@ -1398,13 +1437,32 @@ def login_shell() -> str:
     return os.environ.get("SHELL") or "/bin/sh"
 
 
+def powershell_quote(text: str) -> str:
+    return "'" + text.replace("'", "''") + "'"
+
+
+def shell_quote(arg: str) -> str:
+    """One argument of a command typed into a tab's shell (see login_shell)."""
+    if not WINDOWS:
+        return shlex.quote(arg)
+    if re.fullmatch(r"[A-Za-z0-9_-]+", arg):
+        return arg
+    if program_name(login_shell()) in ("pwsh", "powershell"):
+        # Quoted even where it looks plain: unquoted, Windows PowerShell
+        # splits -name.value in two and reads a comma as a list.
+        return powershell_quote(arg)
+    # cmd: the C runtime's rules, where a backslash counts only before a quote.
+    arg = re.sub(r'(\\*)"', r'\1\1\\"', arg)
+    return '"' + re.sub(r"(\\+)$", r"\1\1", arg) + '"'
+
+
 def shell_with_env(env: dict[str, str]) -> list[str]:
     """The login shell, started with env set (hc run has no --env)."""
     shell = login_shell()
     if not WINDOWS:
         return ["env", *[f"{k}={v}" for k, v in env.items()], shell]
     if program_name(shell) in ("pwsh", "powershell"):
-        sets = "; ".join("${env:%s} = '%s'" % (k, v.replace("'", "''")) for k, v in env.items())
+        sets = "; ".join(f"${{env:{k}}} = {powershell_quote(v)}" for k, v in env.items())
         return [shell, "-NoLogo", "-NoExit", "-Command", sets]
     return [shell, "/d", "/k", "&& ".join(f"set {k}={v}" for k, v in env.items())]
 
@@ -1600,9 +1658,10 @@ class HerdrCore:
     def create_tab(self, workspace: str, cwd: Path, label: str, env: dict[str, str]) -> tuple[str, str]:
         return self._start(cwd, workspace, label, env)
 
-    def start_agent(self, pane_id: str, name: str, kind: str = "hermes") -> None:
+    def start_agent(self, pane_id: str, name: str, kind: str = "hermes",
+                    args: list[str] | None = None) -> None:
         # Types the agent's command into the tab's shell, as a person would.
-        run([self.binary, "send", pane_id, kind])
+        run([self.binary, "send", pane_id, " ".join([kind, *map(shell_quote, args or [])])])
 
     def run_command(self, pane_id: str, command: str) -> None:
         run([self.binary, "send", pane_id, command])
@@ -1675,7 +1734,8 @@ def corral_palette_keybinding() -> str | None:
 def ensure_layout(herdr: Any, workspace: str, worktree: Path, port: int, host: str,
                   remote_host: str, start_agent: bool, repo: dict[str, Any] | None = None,
                   agent_kind: str = "hermes", https: str | None = None,
-                  start_dev: bool = False, before_agent: Callable[[], Any] | None = None) -> str | None:
+                  start_dev: bool = False, before_agent: Callable[[], Any] | None = None,
+                  agent_args: list[str] | None = None) -> str | None:
     """The worktree's agent, shell and server tabs, then before_agent() (its
     dependencies: the tabs show at once, while the agent waits for a worktree
     that's ready), then metadata and the agent. Returns the server tab's pane
@@ -1729,7 +1789,8 @@ def ensure_layout(herdr: Any, workspace: str, worktree: Path, port: int, host: s
         agent = by_label["agent"]
         pane_id = agent.get("pane_id")
         if pane_id and not herdr.has_agent(pane_id):
-            herdr.start_agent(pane_id, f"hwt-{hashlib.sha1(str(worktree).encode()).hexdigest()[:8]}", agent_kind)
+            herdr.start_agent(pane_id, f"hwt-{hashlib.sha1(str(worktree).encode()).hexdigest()[:8]}", agent_kind,
+                              *([agent_args] if agent_args else []))
     return new_server
 
 
@@ -1922,6 +1983,8 @@ def bootstrap(cfg: dict[str, Any], state: Path, worktree: Path, workspace: str,
 def _bootstrap_locked(cfg: dict[str, Any], state: Path, worktree: Path, workspace: str,
                       herdr: Any | None = None, requested_port: int | None = None) -> dict[str, Any]:
     name, repo, canonical = validate_worktree_identity(cfg, worktree)
+    start_agent, agent_kind, agent_args = remembered_agent(state, worktree) or (
+        bool(repo.get("start_agent", False)), cfg.get("agent_kind", "hermes"), [])
     ports=cfg.get("ports",{}); port=allocate_port(state,str(worktree),int(ports.get("start",4100)),int(ports.get("end",4199)),requested_port)
     try:
         file_ops = repo.get("files")
@@ -1940,13 +2003,13 @@ def _bootstrap_locked(cfg: dict[str, Any], state: Path, worktree: Path, workspac
         deps: list[str] = []
         server_pane = ensure_layout(
             h, workspace, worktree, port, cfg.get("dev_host", "127.0.0.1"), cfg.get("remote_host", ""),
-            bool(repo.get("start_agent", False)), repo_view, agent_kind=cfg.get("agent_kind", "hermes"),
+            start_agent, repo_view, agent_kind=agent_kind, agent_args=agent_args,
             https=https, start_dev=start_dev,
             before_agent=lambda: deps.append(
                 prepare_dependencies(canonical, worktree, repo.get("dependencies", {"policy": "clone"}))))
         dep_status = deps[0]
     except Exception:
-        release_port(state, str(worktree), cfg)
+        release_port(state, str(worktree), cfg, keep_agent=True)
         raise
     # The dev server starts once dependencies are in place, in a server tab
     # this bootstrap opened (reopening a worktree never starts a second one).
@@ -2365,7 +2428,59 @@ def interactive_new_setup(args, cfg: dict[str, Any]) -> None:
     args.repo = repo["path"]
 
 
+def model_effort_args(kind: str, model: str | None, effort: str | None) -> list[str]:
+    """--model and --effort as the agent's own arguments."""
+    if not (model or effort):
+        return []
+    name = program_name(kind)
+    if name in ("claude", "agy", "grok"):
+        return [*(["--model", model] if model else []), *(["--effort", effort] if effort else [])]
+    if name == "codex":
+        return [*(["-m", model] if model else []),
+                *(["-c", f"model_reasoning_effort={effort}"] if effort else [])]
+    raise WorkflowError(f"--model and --effort are known for claude, agy, grok and codex, not {kind!r}; "
+                        "pass its own flags with --agent-args")
+
+
+def split_agent_args(text: str) -> list[str]:
+    """--agent-args as separate arguments, split the way a POSIX shell quotes
+    (on Windows a backslash is only a backslash, as in its paths)."""
+    lex = shlex.shlex(text, posix=True)
+    lex.whitespace_split = True
+    lex.commenters = ""
+    if WINDOWS:
+        lex.escape = ""
+    try:
+        return list(lex)
+    except ValueError as exc:
+        raise WorkflowError(f"--agent-args is not quoted correctly ({str(exc).lower()}): {text!r}") from None
+
+
+def new_agent_flags(args, cfg: dict[str, Any], herdr: Any) -> tuple[bool | None, str, list[str]]:
+    """`hwt new`'s --agent, --model, --effort and --agent-args, checked before
+    anything is created: (start the agent? None when --agent wasn't given,
+    its kind, its extra arguments)."""
+    agent, model, effort, raw = (getattr(args, key, None) for key in ("agent", "model", "effort", "agent_args"))
+    for flag, value in (("--agent", agent), ("--model", model), ("--effort", effort)):
+        if value is not None and not value.strip():
+            raise WorkflowError(f"{flag} needs a value")
+    if agent is not None and agent.strip().lower() == "none":
+        given = [flag for flag, value in (("--model", model), ("--effort", effort), ("--agent-args", raw))
+                 if value is not None]
+        if given:
+            raise WorkflowError(f"--agent none starts no agent, so it can't be combined with {', '.join(given)}")
+        return False, "", []
+    kind = agent.strip() if agent is not None else cfg.get("agent_kind", "hermes")
+    extra = model_effort_args(kind, model and model.strip(), effort and effort.strip())
+    extra += split_agent_args(raw) if raw is not None else []
+    if extra and not is_desktop(herdr) and not herdr.agent_start_takes_args():
+        raise WorkflowError("this herdr's 'agent start' takes no arguments for the agent, so --model, --effort "
+                            "and --agent-args can't be passed on; update Herdr")
+    return (None if agent is None else True), kind, extra
+
+
 def cmd_new(args, cfg, state, herdr: Herdr):
+    start_agent, agent_kind, agent_args = new_agent_flags(args, cfg, herdr)
     if not args.branch:
         interactive_new_setup(args, cfg)
     if args.repo:
@@ -2385,6 +2500,12 @@ def cmd_new(args, cfg, state, herdr: Herdr):
     if repo.get("mode")!="worktree": raise WorkflowError(f"{name} is configured for workspace opening only")
     cfg = maybe_offer_init(args, cfg, name)
     repo = cfg["repositories"][name]
+    flagged = start_agent is not None or bool(agent_args)
+    if start_agent is None:
+        start_agent = bool(repo.get("start_agent", False))
+    if agent_args and not start_agent:
+        raise WorkflowError(f"{name} has start_agent = false, so --model, --effort and --agent-args have no agent "
+                            "to go to; add --agent <kind> to start one")
     canonical=resolve_existing(Path(repo["path"])); branch=args.branch; base=args.base or repo.get("base_branch","main")
     run(["git","check-ref-format","--branch",branch])
     if repo.get("fetch",True): fetch_with_offline_fallback(canonical,repo.get("remote","origin"))
@@ -2412,6 +2533,9 @@ def cmd_new(args, cfg, state, herdr: Herdr):
     # No --label: a label becomes the workspace's custom_name, which disables
     # Herdr's branch-derived sidebar display (strip_prefix("worktree/")).
     command=["worktree","create","--workspace",canonical_workspace,"--branch",branch,"--base",base,"--path",str(path),"--no-focus" if args.background else "--focus"]
+    # Before the worktree exists: Herdr's worktree.created hook bootstraps it
+    # too, and whichever bootstrap comes first starts the agent.
+    remember_agent(state, path, (start_agent, agent_kind, agent_args) if flagged else None)
     try:
         if desktop:
             workspace = herdr.create_worktree(canonical, branch, base, path)
@@ -2420,6 +2544,7 @@ def cmd_new(args, cfg, state, herdr: Herdr):
             workspace=json_result(obj,"result","workspace","workspace_id")
     except WorkflowError:
         # A failed create must not leave an empty namespace directory behind.
+        remember_agent(state, path, None)
         if created_namespace:
             with contextlib.suppress(OSError):
                 path.parent.rmdir()
@@ -3685,6 +3810,10 @@ def parser() -> argparse.ArgumentParser:
     sub=p.add_subparsers(dest="command",required=True,
                          metavar="{new,open,init,add,info,list,status,dev,remove,cleanup,sweep,reap,palette,doctor,update}")
     n=sub.add_parser("new",help="create a worktree for a new branch"); n.add_argument("branch",nargs="?",help="omit to choose repository, base, and name interactively"); n.add_argument("--base"); n.add_argument("--repo"); n.add_argument("--background",action="store_true")
+    n.add_argument("--agent",metavar="KIND",help="the agent to start in this worktree's agent tab instead of the configured one; 'none' starts none")
+    n.add_argument("--model",help="the agent's model (claude, agy, grok, codex)")
+    n.add_argument("--effort",metavar="LEVEL",help="the agent's effort level (claude, agy, grok, codex)")
+    n.add_argument("--agent-args",metavar="ARGS",help="more arguments for the agent, as one quoted string, e.g. --agent-args=\"--verbose\"")
     o=sub.add_parser("open",help="open a repository or existing worktree"); o.add_argument("target",nargs="?",help="repository, branch, or worktree name; omit to pick from a list")
     i=sub.add_parser("init",help="interactively configure a repository"); i.add_argument("repository",nargs="?")
     a=sub.add_parser("add",help="configure a repository with defaults, no questions"); a.add_argument("path"); a.add_argument("--base",help="remote-tracking base branch (default: the remote's default branch)")

@@ -1900,6 +1900,252 @@ class BaseRefTests(unittest.TestCase):
         fake.call.assert_not_called()
 
 
+class NewAgentFlagTests(unittest.TestCase):
+    """`hwt new --agent/--model/--effort/--agent-args` on the Herdr TUI, and
+    the helpers behind them (Desktop: test_desktop.py; Windows: test_windows.py)."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.root = Path(self.tmp.name)
+        self.repo = self.root / "demo"
+        self.repo.mkdir()
+        hwt.git(self.repo.parent, "init", "-q", str(self.repo))
+        (self.repo / "f").write_text("x")
+        hwt.git(self.repo, "add", "f")
+        hwt.git(self.repo, "-c", "user.email=t@example.invalid", "-c", "user.name=T",
+                "-c", "commit.gpgsign=false", "commit", "-q", "-m", "c")
+        self.worktrees = self.root / ".wts"
+        self.worktrees.mkdir()
+        self.state = self.root / "state"
+        self.path = self.worktrees / "demo" / hwt.branch_slug("feature/x")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def flags(self, *flags):
+        return hwt.parser().parse_args(["new", "feature/x", *flags])
+
+    def new(self, herdr, *flags, agent_kind="claude", **repo):
+        """cmd_new up to bootstrap; returns what it recorded for the worktree's agent."""
+        cfg = {"canonical_root": str(self.root), "worktree_root": str(self.worktrees),
+               "agent_kind": agent_kind,
+               "repositories": {"demo": {"path": str(self.repo), "mode": "worktree", "fetch": False,
+                                         "start_agent": True, **repo}}}
+        args = self.flags("--repo", str(self.repo), "--base", "HEAD", "--background", *flags)
+        args.config = Path("/nonexistent")
+        if not herdr.call.side_effect:
+            herdr.call.return_value = {"result": {"workspace": {"workspace_id": "w9"}}}
+        with mock.patch.object(hwt.sys, "stdin", mock.Mock(isatty=lambda: False)), \
+             mock.patch.object(hwt, "ensure_canonical_workspace", return_value="w1"), \
+             mock.patch.object(hwt, "bootstrap", return_value={"port": 4100}), \
+             contextlib.redirect_stdout(io.StringIO()):
+            hwt.cmd_new(args, cfg, self.state, herdr)
+        return hwt.remembered_agent(self.state, self.path)
+
+    def test_model_and_effort_for_each_known_harness(self):
+        for kind in ("claude", "agy", "grok"):
+            self.assertEqual(hwt.model_effort_args(kind, "m1", "high"), ["--model", "m1", "--effort", "high"])
+            self.assertEqual(hwt.model_effort_args(kind, "m1", None), ["--model", "m1"])
+            self.assertEqual(hwt.model_effort_args(kind, None, "high"), ["--effort", "high"])
+        self.assertEqual(hwt.model_effort_args("codex", "m1", "high"),
+                         ["-m", "m1", "-c", "model_reasoning_effort=high"])
+        self.assertEqual(hwt.model_effort_args("codex", "m1", None), ["-m", "m1"])
+        self.assertEqual(hwt.model_effort_args("codex", None, "high"), ["-c", "model_reasoning_effort=high"])
+
+    def test_other_harnesses_refuse_model_and_effort_and_name_agent_args(self):
+        for kind in ("opencode", "hermes", "gemini", "my-agent", "claude --resume"):
+            for model, effort in (("m1", None), (None, "high"), ("m1", "high")):
+                with self.subTest(kind=kind, model=model, effort=effort):
+                    with self.assertRaisesRegex(hwt.WorkflowError, "--agent-args") as caught:
+                        hwt.model_effort_args(kind, model, effort)
+                    self.assertIn(repr(kind), str(caught.exception))
+            self.assertEqual(hwt.model_effort_args(kind, None, None), [], "nothing asked, nothing refused")
+
+    def test_agent_args_split_like_a_shell_and_reject_bad_quoting(self):
+        self.assertEqual(hwt.split_agent_args("--verbose  --add-dir '/tmp/my dir' --x=\"a b\""),
+                         ["--verbose", "--add-dir", "/tmp/my dir", "--x=a b"])
+        self.assertEqual(hwt.split_agent_args("a#b # c"), ["a#b", "#", "c"], "no comments")
+        self.assertEqual(hwt.split_agent_args("  "), [])
+        for bad in ("'unclosed", 'also "unclosed'):
+            with self.assertRaisesRegex(hwt.WorkflowError, "--agent-args is not quoted correctly"):
+                hwt.split_agent_args(bad)
+
+    def test_the_tui_passes_agent_arguments_after_a_double_dash(self):
+        ok = hwt.subprocess.CompletedProcess([], 0, "{}", "")
+        with mock.patch.object(hwt, "run", return_value=ok) as command:
+            hwt.Herdr("herdr").start_agent("w1:p1", "hwt-1", "codex", ["-m", "my model", "--search"])
+        command.assert_called_once_with(
+            ["herdr", "agent", "start", "hwt-1", "--kind", "codex", "--pane", "w1:p1", "--timeout", "120000",
+             "--", "-m", "my model", "--search"], check=False)
+
+    def test_the_tui_command_is_unchanged_without_agent_arguments(self):
+        ok = hwt.subprocess.CompletedProcess([], 0, "{}", "")
+        for args in ((), (None,), ([],)):
+            with mock.patch.object(hwt, "run", return_value=ok) as command:
+                hwt.Herdr("herdr").start_agent("w1:p1", "hwt-1", "claude", *args)
+            command.assert_called_once_with(
+                ["herdr", "agent", "start", "hwt-1", "--kind", "claude", "--pane", "w1:p1", "--timeout", "120000"],
+                check=False)
+
+    def test_herdrs_own_help_says_whether_agent_start_takes_arguments(self):
+        cases = [
+            ("Usage: herdr agent start <NAME> --kind <KIND> --pane <ID> [OPTIONS] [-- [AGENT_ARG]...]", "", True),
+            ("", "usage: herdr agent start <name> --kind KIND --pane ID [--timeout MS] [-- <agent-args...>]", True),
+            ("", "usage: herdr agent start <name> [--cwd PATH] [--workspace ID] -- <argv...>", False),
+            ("", "error: unrecognized subcommand 'agent'", False),
+        ]
+        for stdout, stderr, expected in cases:
+            result = hwt.subprocess.CompletedProcess([], 0 if stdout else 2, stdout, stderr)
+            with mock.patch.object(hwt, "run", return_value=result) as command:
+                self.assertIs(hwt.Herdr("herdr").agent_start_takes_args(), expected, stdout or stderr)
+            command.assert_called_once_with(["herdr", "agent", "start", "--help"], check=False)
+
+    def test_tui_new_records_the_agent_and_its_arguments_for_the_worktree(self):
+        herdr = mock.Mock()
+        self.assertEqual(self.new(herdr, "--agent", "codex", "--model", "gpt", "--effort", "high",
+                                  "--agent-args", "--search 'a b'"),
+                         (True, "codex", ["-m", "gpt", "-c", "model_reasoning_effort=high", "--search", "a b"]))
+        herdr.agent_start_takes_args.assert_called_once_with()
+
+    def test_tui_new_without_the_flags_leaves_the_agent_to_the_configuration(self):
+        herdr = mock.Mock()
+        self.assertIsNone(self.new(herdr))
+        self.assertIsNone(self.new(herdr, start_agent=False))
+        self.assertIsNone(self.new(herdr, "--agent-args", ""))
+        herdr.agent_start_takes_args.assert_not_called()
+
+    def test_a_new_worktree_does_not_inherit_the_choice_of_an_earlier_one_at_its_path(self):
+        herdr = mock.Mock()
+        self.assertEqual(self.new(herdr, "--agent", "none"), (False, "", []))
+        self.assertIsNone(self.new(herdr))
+
+    def test_model_alone_goes_to_the_configured_agent(self):
+        self.assertEqual(self.new(mock.Mock(), "--model", "opus"), (True, "claude", ["--model", "opus"]))
+
+    def test_the_choice_is_recorded_before_herdr_creates_the_worktree(self):
+        # Herdr's worktree.created hook bootstraps the worktree as well, and
+        # may get there before `hwt new` does.
+        seen = []
+
+        def call(*command):
+            seen.append((command[:2], hwt.remembered_agent(self.state, self.path)))
+            return {"result": {"workspace": {"workspace_id": "w9"}}}
+
+        herdr = mock.Mock()
+        herdr.call.side_effect = call
+        self.new(herdr, "--agent", "none")
+        self.assertEqual(seen, [(("worktree", "create"), (False, "", []))])
+
+    def test_a_worktree_herdr_could_not_create_leaves_no_choice_behind(self):
+        herdr = mock.Mock()
+        herdr.call.side_effect = hwt.WorkflowError("worktree_create_failed")
+        with self.assertRaisesRegex(hwt.WorkflowError, "worktree_create_failed"):
+            self.new(herdr, "--agent", "codex", "--model", "gpt")
+        self.assertIsNone(hwt.remembered_agent(self.state, self.path))
+
+    def test_tui_new_agent_none_and_explicit_agent_override_start_agent(self):
+        herdr = mock.Mock()
+        self.assertEqual(self.new(herdr, "--agent", "none"), (False, "", []))
+        self.assertEqual(self.new(herdr, "--agent", "grok", start_agent=False), (True, "grok", []))
+        herdr.agent_start_takes_args.assert_not_called()
+
+    def test_a_tui_herdr_that_takes_no_agent_arguments_refuses_them_before_creating_anything(self):
+        for flags in (("--model", "opus"), ("--effort", "high"), ("--agent-args", "--verbose x"),
+                      ("--agent", "codex", "--model", "gpt")):
+            with self.subTest(flags=flags):
+                herdr = mock.Mock()
+                herdr.agent_start_takes_args.return_value = False
+                with mock.patch.object(hwt, "bootstrap") as bootstrap, \
+                        mock.patch.object(hwt, "ensure_canonical_workspace") as canonical, \
+                        self.assertRaisesRegex(hwt.WorkflowError, "takes no arguments for the agent.*update Herdr"):
+                    self.new(herdr, *flags)
+                herdr.call.assert_not_called()
+                canonical.assert_not_called()
+                bootstrap.assert_not_called()
+                self.assertEqual(list(self.worktrees.iterdir()), [])
+                self.assertIsNone(hwt.remembered_agent(self.state, self.path))
+        # Nothing to pass on: such a herdr still starts the plain agent.
+        herdr = mock.Mock()
+        herdr.agent_start_takes_args.return_value = False
+        self.assertEqual(self.new(herdr, "--agent", "codex"), (True, "codex", []))
+
+    def test_tui_validation_fails_before_herdr_is_touched(self):
+        cases = [(("--agent", "none", "--model", "opus"), "--agent none"),
+                 (("--agent", " "), "--agent needs a value"),
+                 (("--model", ""), "--model needs a value"),
+                 (("--effort", " "), "--effort needs a value"),
+                 (("--agent", "opencode", "--effort", "high"), "--agent-args"),
+                 (("--agent-args", "'unclosed"), "not quoted correctly")]
+        for flags, message in cases:
+            with self.subTest(flags=flags):
+                herdr = mock.Mock()
+                with self.assertRaisesRegex(hwt.WorkflowError, message):
+                    self.new(herdr, *flags)
+                herdr.call.assert_not_called()
+                self.assertEqual(list(self.worktrees.iterdir()), [])
+        herdr = mock.Mock()
+        with self.assertRaisesRegex(hwt.WorkflowError, "start_agent = false"):
+            self.new(herdr, "--model", "opus", start_agent=False)
+        herdr.call.assert_not_called()
+
+    def bootstrap(self, chosen, fail=False, **repo):
+        """A bootstrap as Herdr's hook and `hwt open` run it; returns the agents started."""
+        fake = hwt.FakeHerdrForTests()
+        fake.seed_workspace("w1", "/wt", [])
+        worktree = self.root / "wt"
+        worktree.mkdir(exist_ok=True)
+        hwt.remember_agent(self.state, worktree, chosen)
+        identity = ("demo", {"files": [], **repo}, worktree)
+        deps = mock.Mock(side_effect=hwt.WorkflowError("install broke") if fail else None, return_value="none")
+        with mock.patch.object(hwt, "validate_worktree_identity", return_value=identity), \
+                mock.patch.object(hwt, "port_is_free", return_value=True), \
+                mock.patch.object(hwt, "prepare_dependencies", deps):
+            hwt.bootstrap({"agent_kind": "claude"}, self.state, worktree, "w1", fake)
+        return fake.agent_launches
+
+    def test_every_bootstrap_starts_the_agent_new_chose(self):
+        self.assertEqual(self.bootstrap(None, start_agent=True), [("claude", [])])
+        self.assertEqual(self.bootstrap(None, start_agent=False), [])
+        self.assertEqual(self.bootstrap((True, "codex", ["-m", "gpt"]), start_agent=False),
+                         [("codex", ["-m", "gpt"])])
+        self.assertEqual(self.bootstrap((False, "", []), start_agent=True), [])
+
+    def test_the_choice_goes_with_the_worktrees_lease_and_survives_a_failed_bootstrap(self):
+        worktree = self.root / "wt"
+        with self.assertRaisesRegex(hwt.WorkflowError, "install broke"):
+            self.bootstrap((False, "", []), fail=True, start_agent=True)
+        self.assertIsNone(hwt.leased_port(self.state, str(worktree)))
+        self.assertEqual(hwt.remembered_agent(self.state, worktree), (False, "", []))
+        hwt.release_port(self.state, str(worktree))
+        self.assertIsNone(hwt.remembered_agent(self.state, worktree))
+
+    def test_choices_of_worktrees_that_are_gone_are_dropped(self):
+        here, gone = self.root / "here", self.root / "gone"
+        here.mkdir()
+        hwt.remember_agent(self.state, gone, (False, "", []))
+        hwt.remember_agent(self.state, here, (True, "codex", ["-m", "gpt"]))
+        self.assertIsNone(hwt.remembered_agent(self.state, gone))
+        hwt.remember_agent(self.state, self.root / "next", (False, "", []))
+        self.assertEqual(hwt.remembered_agent(self.state, here), (True, "codex", ["-m", "gpt"]))
+
+    def test_a_herdr_double_with_the_old_start_agent_signature_still_works(self):
+        class Old(hwt.FakeHerdrForTests):
+            def start_agent(self, pane_id, name, kind="hermes"):
+                self.started = (pane_id, kind)
+
+        fake = Old()
+        fake.seed_workspace("w1", "/wt", ["agent", "shell", "server"])
+        hwt.ensure_layout(fake, "w1", Path("/wt"), 4100, "127.0.0.1", "", True, {}, agent_kind="claude")
+        self.assertEqual(fake.started, ("w1:p1", "claude"))
+
+    def test_the_parser_takes_the_flags_and_defaults_to_none(self):
+        plain = self.flags()
+        self.assertEqual((plain.agent, plain.model, plain.effort, plain.agent_args), (None, None, None, None))
+        full = self.flags("--agent", "codex", "--model", "gpt", "--effort", "high", "--agent-args=--search")
+        self.assertEqual((full.agent, full.model, full.effort, full.agent_args),
+                         ("codex", "gpt", "high", "--search"))
+
+
 class OpenPickerTests(unittest.TestCase):
     CFG = {"repositories": {
         "demo": {"path": "/canon/demo", "mode": "worktree"},
